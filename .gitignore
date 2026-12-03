@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.zip
+# The extension private key must never be committed (see AGENTS.md).
+*.pem
+.env*

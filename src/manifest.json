@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Chunkly",
+  "version": "0.0.0",
+  "description": "Add a phrase you select on any page to a Chunkly module.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3cwc5qn7nAamY7Fq8SfZMUSOjWrfbWZDrbI18pJCWJZWeJnGlQSdV98JisobAaJ7xlCrQZjfLekS3VTxo8OgC7mrKMe07pMgR/W/GtO88DBwTun658na82WPmGyuS9J9ShVTjl7tlm/Opee8khGrdlbVYWoYsWlg/e9A4eVD7gvBdpkpGqR1ZKSt5HSI87l6pgXly1b1C86+avK9f6gAq5GQZS3j7WqP0hOMG/FfVbU45RnhjQzVlWOxNyO81pDWrtIWCXHzqFSZSCBWjaqshC9Am/9jvACvYvOPZcLblo2zPLZRv6phmoH6Gr79c+C5k4K7FB/Y8znUZ2S6NOgWIQIDAQAB",
+  "minimum_chrome_version": "120",
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "Chunkly" },
+  "permissions": ["cookies"]
+}

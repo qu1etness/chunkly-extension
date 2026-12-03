@@ -1,0 +1,2092 @@
+openapi: 3.0.3
+info:
+  title: Chunkly API
+  version: 1.0.0
+  description: |
+    Contract between the Next.js web app (`chunkly.online`) and the Go API
+    (`api.chunkly.online`). This file is the single source of truth for both sides.
+
+    - Go server types: `oapi-codegen` -> `api/internal/platform/http/apigen/apigen.gen.go`
+    - TypeScript types: `openapi-typescript` -> `web/src/lib/api/generated/schema.ts`
+
+    Summary:
+
+    - JSON bodies, `camelCase` keys, UUID ids, RFC 3339 UTC timestamps.
+    - Response keys are always present; "no value" is `null`, never an omitted key.
+    - Enum values and error codes stay lowercase `snake_case` (`typed_cloze`); only keys, path and query parameter names are camelCase.
+    - Lists return `{ items, nextCursor }`, newest id first.
+    - Errors are RFC 9457 `application/problem+json` with a stable `code`.
+    - Mutations (POST/PUT/PATCH/DELETE) need the `chunkly_session` cookie **and**
+      the `X-CSRF-Token` header, except operations marked `security: []` or
+      `x-csrf: origin-check`.
+    - `x-roles` lists the roles allowed to call an operation. Other roles get
+      `404` on admin routes and `403 forbidden_role` elsewhere.
+  contact:
+    name: Chunkly
+servers:
+  - url: https://api.chunkly.online
+    description: Production
+  - url: http://localhost:8080
+    description: Local development (docker-compose.dev.yml)
+security:
+  - sessionCookie: []
+    csrfToken: []
+tags:
+  - name: system
+    description: Liveness and readiness probes (no auth, not versioned).
+  - name: auth
+    description: Identity, sessions, current user.
+  - name: modules
+    description: Teacher studio - modules, chunks, lesson plans, generation, publish.
+  - name: lessons
+    description: 'Teacher - standalone lessons (ADR-053): lessons with no owner module, linked to up to 10 modules and assigned to classes. Module lessons stay under `/v1/modules/{moduleId}/lesson-plan`.'
+  - name: cohorts
+    description: Teacher - cohorts, module and lesson assignments, join links, enrolled students.
+  - name: analytics
+    description: Teacher dashboard metrics.
+  - name: join
+    description: Student entry via join link.
+  - name: learn
+    description: Student home, practice sessions, review submission.
+  - name: billing
+    description: Plans, usage, checkout, provider webhooks.
+  - name: privacy
+    description: Data export, account deletion, email unsubscribe.
+  - name: admin
+    description: Internal operations (ADMIN only). Every other caller, including one with no session or an expired one, gets `404 not_found`.
+paths:
+  /v1/me:
+    get:
+      tags:
+        - auth
+      operationId: getMe
+      summary: Current user, role profile and onboarding state
+      description: Re-issues the `chunkly_csrf` cookie when it is missing.
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/modules:
+    get:
+      tags:
+        - modules
+      operationId: listModules
+      summary: List the caller's modules (newest first)
+      x-roles:
+        - teacher
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/ModuleStatus'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModulePage'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/modules/{moduleId}:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/generation:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/generation/events:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/generation/retry:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/chunks:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+    post:
+      tags:
+        - modules
+      operationId: createChunk
+      summary: Add a chunk by hand (origin `manual`)
+      description: |
+        Requires `phrase`, `kind`, `definition`, `exampleSentence` and `clozeSpan`,
+        where `clozeSpan` is part of `exampleSentence` (`422` with
+        `code = not_in_example` otherwise). `translation` is optional;
+        `distractors` is empty or exactly 3. Does not use AI or quota.
+        At most 50 live chunks per module (`422` with `code = limit_reached` on `/`).
+      x-roles:
+        - teacher
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateChunkRequest'
+      responses:
+        '201':
+          description: Chunk created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chunk'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/modules/{moduleId}/chunks/suggest:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+    post:
+      tags:
+        - modules
+      operationId: suggestChunk
+      summary: Suggest every field of one new chunk for a phrase (Fill with AI)
+      description: |
+        Suggests every field of one new chunk for `phrase` in one of the teacher's
+        modules. It never creates a chunk: the client fills the New chunk form and
+        saves it with `createChunk`. **Quota:** a module whose `aiSuggestEnabled` is
+        false is charged 1 module of the monthly quota (the count `Usage.modulesUsed`
+        shows) by its first **successful** suggestion, and `aiSuggestEnabled` becomes
+        true in the same step. A failed model call, invalid output or a timeout
+        charges nothing. A module is charged at most once, whether by a suggestion or
+        by an AI build (`GenerationStatus.quotaConsumed`). A charged module never uses
+        quota for suggestions, and a retried build of it uses none either. While
+        `aiSuggestEnabled` is false, `402 quota_exceeded` answers when the monthly
+        quota is used up, also when it ran out during the model call. **Limits:** at
+        most 75 suggestion attempts per module and 60 per teacher per rolling hour.
+        Each attempt that reaches the model counts even when it fails. This window is
+        separate from the one `regenerateChunk` and `generateLessonPlan` share.
+        `422 limit_reached` on `/` at 50 live chunks or 75 attempts.
+
+        - `409 conflict`: the module's generation run is `queued` or `running`.
+        - `503 generation_paused`: a kill switch, or the spend breaker for a Free teacher.
+        - `503 dependency_unavailable`: the model failed, timed out (30 s) or returned invalid output after one repair.
+      x-roles:
+        - teacher
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuggestChunkRequest'
+      responses:
+        '200':
+          description: A suggestion for every field of the New chunk form. Nothing is saved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChunkSuggestion'
+        '402':
+          $ref: '#/components/responses/QuotaExceeded'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/modules/{moduleId}/lesson-plan/generate:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/chunks/order:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/chunks/{chunkId}:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+      - $ref: '#/components/parameters/ChunkId'
+  /v1/modules/{moduleId}/chunks/{chunkId}/regenerate:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+      - $ref: '#/components/parameters/ChunkId'
+  /v1/modules/{moduleId}/lesson-plan:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/publish:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/unpublish:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/share:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/preview:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/modules/{moduleId}/dashboard:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/lessons/{lessonId}:
+    parameters:
+      - $ref: '#/components/parameters/LessonId'
+  /v1/cohorts/{cohortId}:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+  /v1/cohorts/{cohortId}/assignments:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+  /v1/cohorts/{cohortId}/assignments/{assignmentId}:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+      - $ref: '#/components/parameters/AssignmentId'
+  /v1/cohorts/{cohortId}/join-tokens:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+  /v1/cohorts/{cohortId}/join-tokens/{joinTokenId}:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+      - $ref: '#/components/parameters/JoinTokenId'
+  /v1/cohorts/{cohortId}/students:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+  /v1/cohorts/{cohortId}/students/{studentId}:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+      - $ref: '#/components/parameters/StudentId'
+  /v1/cohorts/{cohortId}/lesson-assignments:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+  /v1/cohorts/{cohortId}/lesson-assignments/{lessonAssignmentId}:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+      - $ref: '#/components/parameters/LessonAssignmentId'
+  /v1/cohorts/{cohortId}/students/{studentId}/lessons:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+      - $ref: '#/components/parameters/StudentId'
+  /v1/cohorts/{cohortId}/students/{studentId}/lessons/{lessonId}:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+      - $ref: '#/components/parameters/StudentId'
+      - $ref: '#/components/parameters/LessonId'
+  /v1/cohorts/{cohortId}/students/{studentId}/lessons/{lessonId}/exercises/{exerciseId}/feedback:
+    parameters:
+      - $ref: '#/components/parameters/CohortId'
+      - $ref: '#/components/parameters/StudentId'
+      - $ref: '#/components/parameters/LessonId'
+      - $ref: '#/components/parameters/ExerciseId'
+  /v1/join/{token}:
+    parameters:
+      - $ref: '#/components/parameters/JoinTokenPath'
+  /v1/learn/modules/{moduleId}:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/learn/lessons/{lessonId}:
+    parameters:
+      - $ref: '#/components/parameters/LessonId'
+  /v1/learn/lessons/{lessonId}/answers:
+    parameters:
+      - $ref: '#/components/parameters/LessonId'
+  /v1/learn/course-lessons/{lessonId}:
+    parameters:
+      - $ref: '#/components/parameters/LessonId'
+  /v1/learn/course-lessons/{lessonId}/answers:
+    parameters:
+      - $ref: '#/components/parameters/LessonId'
+  /v1/learn/personal-modules:
+    get:
+      tags:
+        - learn
+      operationId: listPersonalModules
+      summary: The student's own personal modules (newest first)
+      x-roles:
+        - student
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModulePage'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/learn/personal-modules/{moduleId}:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/learn/personal-modules/{moduleId}/generation:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+  /v1/learn/personal-modules/{moduleId}/chunks:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+    post:
+      tags:
+        - learn
+      operationId: createPersonalChunk
+      summary: Add a chunk by hand to a personal module
+      description: At most 200 chunks per module (`422` with `code = limit_reached` on `/`). Never uses the AI allowance.
+      x-roles:
+        - student
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateChunkRequest'
+      responses:
+        '201':
+          description: Chunk created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chunk'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/learn/personal-modules/{moduleId}/chunks/suggest:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+    post:
+      tags:
+        - learn
+      operationId: suggestPersonalChunk
+      summary: Suggest every field of one new chunk for a phrase in a personal module (Fill with AI)
+      description: |
+        The learner's `suggestChunk`: the same request, answer and gate, and it never
+        creates a chunk (the client saves with `createPersonalChunk`). It never uses the
+        AI build allowance. **Limits:** at most 75 attempts per module, 10 per rolling hour
+        on Free and 60 on Plus, and 60 per UTC month on Free (`402 quota_exceeded`; Plus
+        has no monthly cap). Each attempt that reaches the model counts even when it fails.
+        `422 limit_reached` on `/` at 50 live chunks or 75 attempts.
+
+        - `403 email_required`: the account has no email, as for an AI build.
+        - `503 generation_paused`: a kill switch, or the spend breaker for a Free learner.
+        - `503 dependency_unavailable`: the model failed, timed out (30 s) or returned invalid output after one repair.
+      x-roles:
+        - student
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuggestChunkRequest'
+      responses:
+        '200':
+          description: A suggestion for every field of the New chunk form. Nothing is saved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChunkSuggestion'
+        '402':
+          $ref: '#/components/responses/QuotaExceeded'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/learn/personal-modules/{moduleId}/chunks/{chunkId}:
+    parameters:
+      - $ref: '#/components/parameters/ModuleId'
+      - $ref: '#/components/parameters/ChunkId'
+  /v1/admin/users/{userId}/plan-override:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: chunkly_session
+      description: |
+        Opaque 32-byte session id (base64url). `HttpOnly; Secure; SameSite=Lax;
+        Domain=.chunkly.online; Path=/; Max-Age=2592000`. Stored hashed in `sessions`.
+    csrfToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: |
+        Must equal the `chunkly_csrf` cookie (readable by JS). The token is
+        `base64url(HMAC-SHA256(server_key, sessionId))`, so a cookie planted by
+        another subdomain does not validate.
+  headers:
+    RetryAfter:
+      description: Seconds until the request may be retried.
+      schema:
+        type: integer
+        minimum: 0
+    RequestId:
+      description: Echo of the request id (from nginx or generated).
+      schema:
+        type: string
+  parameters:
+    ModuleId:
+      name: moduleId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    ChunkId:
+      name: chunkId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    LessonId:
+      name: lessonId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    ExerciseId:
+      name: exerciseId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    CohortId:
+      name: cohortId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    AssignmentId:
+      name: assignmentId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    LessonAssignmentId:
+      name: lessonAssignmentId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    JoinTokenId:
+      name: joinTokenId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    StudentId:
+      name: studentId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    JoinTokenPath:
+      name: token
+      in: path
+      required: true
+      description: 22-char base64url join token (128 bits).
+      schema:
+        type: string
+        pattern: ^[A-Za-z0-9_-]{22}$
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor from a previous page's `nextCursor`.
+      schema:
+        type: string
+        maxLength: 512
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Client-generated UUID. A repeat with the same key and body within 24 h
+        returns the first response; the same key with a different body is `409
+        idempotency_key_reused`.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+  responses:
+    Problem:
+      description: Error (RFC 9457 problem details).
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthenticated:
+      description: No valid session (`unauthenticated`, `session_expired`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Not found, or not owned by the caller (never 403 for ownership).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: State conflict (`version_conflict`, `role_conflict`, `already_exists`, `idempotency_key_reused`, `request_in_progress` (retry after `Retry-After`), `session_superseded` (a newer practice session replaced this one), `lesson_changed` (the exercise was removed; reload the lesson), `join_capacity_reached`, ...).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ValidationFailed:
+      description: Body is well-formed JSON but violates the schema or a business rule; see `errors[]`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    QuotaExceeded:
+      description: Plan limit reached (`quota_exceeded`); upgrading resolves it.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    RateLimited:
+      description: Token bucket empty (`rate_limited`).
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: Temporarily unavailable (`generation_paused`, `dependency_unavailable`, `not_ready`).
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+      description: UUIDv7, generated by the API.
+    Timestamp:
+      type: string
+      format: date-time
+      description: RFC 3339, UTC, at most millisecond precision. The fraction may be trimmed (`2026-10-09T12:00:00Z`, `...00.5Z`, `...00.123Z`); clients accept any length.
+    ErrorCode:
+      type: string
+      description: Stable machine-readable error code. Clients branch on this, not on `title`.
+      enum:
+        - malformed_request
+        - validation_failed
+        - unauthenticated
+        - session_expired
+        - csrf_failed
+        - origin_not_allowed
+        - forbidden_role
+        - not_found
+        - method_not_allowed
+        - conflict
+        - already_exists
+        - version_conflict
+        - role_conflict
+        - idempotency_key_reused
+        - request_in_progress
+        - session_superseded
+        - lesson_changed
+        - token_inactive
+        - join_capacity_reached
+        - publish_requirements_unmet
+        - quota_exceeded
+        - email_required
+        - rate_limited
+        - generation_paused
+        - payload_too_large
+        - unsupported_media_type
+        - dependency_unavailable
+        - not_ready
+        - not_implemented
+        - internal_error
+    FieldError:
+      type: object
+      required:
+        - field
+        - code
+        - message
+      properties:
+        field:
+          type: string
+          description: JSON Pointer into the request body (`/source/text`) or `query.<name>`.
+        code:
+          type: string
+          description: Rule that failed (`required`, `max_length`, `enum`, `range`, `not_in_example`, ...).
+        message:
+          type: string
+          description: Human-readable English message, safe to show.
+    Problem:
+      type: object
+      description: RFC 9457 problem details plus Chunkly extensions.
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - instance
+        - code
+        - requestId
+        - retryAfterSeconds
+        - errors
+      properties:
+        type:
+          type: string
+          description: '`https://chunkly.online/problems/<code>`'
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+          nullable: true
+          description: Human-readable, safe to show.
+        instance:
+          type: string
+          nullable: true
+          description: Request path.
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        requestId:
+          type: string
+        retryAfterSeconds:
+          type: integer
+          nullable: true
+        errors:
+          type: array
+          description: Field-level problems; `[]` when none.
+          items:
+            $ref: '#/components/schemas/FieldError'
+    UserRole:
+      type: string
+      description: '`pending` = signed in but has not chosen teacher or student yet (see `chooseRole`).'
+      enum:
+        - teacher
+        - student
+        - admin
+        - pending
+    ChunkOrigin:
+      type: string
+      enum:
+        - generated
+        - regenerated
+        - edited
+        - manual
+    Cefr:
+      type: string
+      enum:
+        - A1
+        - A2
+        - B1
+        - B2
+        - C1
+        - C2
+    TargetLang:
+      type: string
+      description: Target (learned) language (ADR-002, ADR-056). Fixed when the module is created.
+      enum:
+        - en
+        - es
+    L1Lang:
+      type: string
+      description: Learner's first language for translations (BCP 47), or `none` (ADR-003).
+      enum:
+        - uk
+        - es
+        - pt-BR
+        - pl
+        - tr
+        - de
+        - fr
+        - it
+        - none
+    ChunkKind:
+      type: string
+      description: Generation never gives a Spanish module `phrasal_verb` (a teacher may still pick it by hand).
+      enum:
+        - collocation
+        - phrasal_verb
+        - idiom
+        - fixed_expression
+        - sentence_frame
+    ModuleStatus:
+      type: string
+      enum:
+        - draft
+        - published
+    GenerationState:
+      type: string
+      enum:
+        - queued
+        - running
+        - succeeded
+        - partial
+        - failed
+    GenerationStage:
+      type: string
+      enum:
+        - fetching
+        - chunks
+        - enrichment
+        - lesson_plan
+    QueuedReason:
+      type: string
+      description: Why an accepted generation is waiting (Pro and Max requests while the spend breaker is tripped).
+      enum:
+        - spend_breaker
+    StageState:
+      type: string
+      enum:
+        - pending
+        - running
+        - succeeded
+        - failed
+        - skipped
+    GenerationErrorCode:
+      type: string
+      description: |
+        `url_blocked`: the address, or a redirect, points somewhere the server will not fetch.
+        `url_timeout`: the page did not load within 5 seconds (tried up to 3 times).
+        `url_too_large`: the page is larger than 2 MB.
+        `url_not_html`: the address is not a web page (for example a PDF or an image).
+        `url_no_text`: no readable article text was found on the page.
+        `url_fetch_failed`: the page could not be loaded (not found, error status, TLS or DNS failure, too many redirects).
+        All six end the build `failed` at `fetching` with `quotaConsumed = false`.
+        `source_wrong_language`: the source is not written in the module's target language.
+      enum:
+        - url_blocked
+        - url_fetch_failed
+        - url_timeout
+        - url_too_large
+        - url_not_html
+        - url_no_text
+        - llm_unavailable
+        - llm_invalid_output
+        - no_valid_chunks
+        - source_wrong_language
+        - spend_breaker
+        - internal_error
+    AudioStatus:
+      type: string
+      enum:
+        - none
+        - pending
+        - ready
+        - failed
+    ProgressStatus:
+      type: string
+      enum:
+        - not_started
+        - in_progress
+        - completed
+    ExerciseOrigin:
+      type: string
+      enum:
+        - ai
+        - manual
+    Plan:
+      type: string
+      description: 'Teacher plan (ADR-007): `free` 3 AI modules a month and 2 active students, `pro` 30 and 10, `max` 100 (fair use) and 30.'
+      enum:
+        - free
+        - pro
+        - max
+    LearnerPlan:
+      type: string
+      description: 'Learner plan (ADR-051): `free` 5 AI modules a month, `plus` 50 and audio for personal modules.'
+      enum:
+        - free
+        - plus
+    AudioVoice:
+      type: string
+      enum:
+        - en_us
+        - en_gb
+    AudioAllowance:
+      type: object
+      required:
+        - used
+        - limit
+        - periodStart
+      properties:
+        used:
+          type: integer
+          minimum: 0
+          description: Chunks requested for audio this UTC month. 0 until the TTS spec ships.
+        limit:
+          type: integer
+          minimum: 0
+          description: 0 on free.
+        periodStart:
+          type: string
+          format: date
+          description: First day of the current UTC month.
+    JoinTokenState:
+      type: string
+      enum:
+        - active
+        - revoked
+        - expired
+        - exhausted
+    User:
+      type: object
+      required:
+        - id
+        - role
+        - email
+        - emailVerified
+        - displayName
+        - timezone
+        - createdAt
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        role:
+          $ref: '#/components/schemas/UserRole'
+        email:
+          type: string
+          nullable: true
+        emailVerified:
+          type: boolean
+        displayName:
+          type: string
+          nullable: true
+        timezone:
+          type: string
+          description: IANA time zone, e.g. `Europe/Kyiv`.
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+    OnboardingChecklist:
+      type: object
+      required:
+        - moduleCreated
+        - modulePublished
+        - linkShared
+        - firstStudentJoined
+      properties:
+        moduleCreated:
+          type: boolean
+          description: True once the teacher has a live module other than the sample.
+        modulePublished:
+          type: boolean
+        linkShared:
+          type: boolean
+        firstStudentJoined:
+          type: boolean
+    TeacherProfile:
+      type: object
+      required:
+        - plan
+        - onboarding
+        - sampleModuleId
+        - weeklyDigestOptIn
+      properties:
+        plan:
+          $ref: '#/components/schemas/Plan'
+        onboarding:
+          $ref: '#/components/schemas/OnboardingChecklist'
+        sampleModuleId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The onboarding sample (ADR-008). Null when the account never had one or the teacher deleted it; a deleted sample is never re-created.
+        weeklyDigestOptIn:
+          type: boolean
+    AiModuleAllowance:
+      type: object
+      required:
+        - used
+        - limit
+        - periodStart
+      properties:
+        used:
+          type: integer
+          minimum: 0
+          description: AI-built personal modules this calendar month (UTC).
+        limit:
+          type: integer
+          minimum: 0
+        periodStart:
+          type: string
+          format: date
+          description: First day of the current UTC month.
+    StudentProfile:
+      type: object
+      required:
+        - isAnonymous
+        - dailyDigestOptIn
+        - showSaveProgressPrompt
+        - newCardsPerDay
+        - aiModules
+        - plan
+        - audioVoice
+        - audioChunks
+      properties:
+        newCardsPerDay:
+          type: integer
+          minimum: 5
+          maximum: 30
+          description: Personal daily new-card limit.
+        aiModules:
+          $ref: '#/components/schemas/AiModuleAllowance'
+        plan:
+          $ref: '#/components/schemas/LearnerPlan'
+        audioVoice:
+          $ref: '#/components/schemas/AudioVoice'
+        audioChunks:
+          $ref: '#/components/schemas/AudioAllowance'
+        isAnonymous:
+          type: boolean
+          description: True until an email is linked.
+        dailyDigestOptIn:
+          type: boolean
+          description: Stored only. No daily digest is sent at P0 (ADR-009 amendment, spec 018).
+        showSaveProgressPrompt:
+          type: boolean
+          description: True after the first completed session while anonymous and not dismissed.
+    Me:
+      type: object
+      required:
+        - user
+        - teacher
+        - student
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+        teacher:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/TeacherProfile'
+          nullable: true
+        student:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/StudentProfile'
+          nullable: true
+    SourceSummary:
+      type: object
+      required:
+        - kind
+        - url
+        - charCount
+        - itemCount
+      properties:
+        kind:
+          type: string
+          enum:
+            - text
+            - url
+            - phrases
+        url:
+          type: string
+          nullable: true
+        charCount:
+          type: integer
+          nullable: true
+          description: Null until a URL source is fetched, and for a phrase list.
+        itemCount:
+          type: integer
+          nullable: true
+          description: Items in a phrase list (after merging duplicates); null for text and url.
+    PersonalModule:
+      allOf:
+        - $ref: '#/components/schemas/ModuleSummary'
+        - type: object
+          required:
+            - chunks
+            - generation
+          properties:
+            chunks:
+              type: array
+              description: Live chunks in creation order.
+              items:
+                $ref: '#/components/schemas/Chunk'
+            generation:
+              type: object
+              allOf:
+                - $ref: '#/components/schemas/GenerationStatus'
+              nullable: true
+              description: Null for a manual module.
+    CreateChunkRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - phrase
+        - kind
+        - definition
+        - exampleSentence
+        - clozeSpan
+      description: A manual chunk. `clozeSpan` must be an exact substring of `exampleSentence`. `distractors` is empty or exactly 3.
+      properties:
+        phrase:
+          type: string
+          minLength: 1
+          maxLength: 120
+        kind:
+          $ref: '#/components/schemas/ChunkKind'
+        cefr:
+          $ref: '#/components/schemas/Cefr'
+        definition:
+          type: string
+          minLength: 1
+          maxLength: 500
+        translation:
+          type: string
+          maxLength: 200
+        exampleSentence:
+          type: string
+          minLength: 1
+          maxLength: 300
+        clozeSpan:
+          type: string
+          minLength: 1
+          maxLength: 120
+        distractors:
+          type: array
+          maxItems: 3
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+    SuggestChunkRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - phrase
+      properties:
+        phrase:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Code points after NFC and collapsing spaces.
+        hint:
+          type: string
+          maxLength: 120
+          description: Meaning or context that picks one sense. Empty after trimming = absent.
+    ChunkSuggestion:
+      type: object
+      required:
+        - kind
+        - cefr
+        - definition
+        - translation
+        - exampleSentence
+        - clozeSpan
+        - distractors
+      description: Every field of a New chunk form; the values pass `createChunk` as they are.
+      properties:
+        kind:
+          $ref: '#/components/schemas/ChunkKind'
+        cefr:
+          $ref: '#/components/schemas/Cefr'
+        definition:
+          type: string
+          minLength: 1
+          maxLength: 500
+        translation:
+          type: string
+          maxLength: 200
+          nullable: true
+          description: Null only when the module's `l1Lang = none`.
+        exampleSentence:
+          type: string
+          minLength: 1
+          maxLength: 300
+        clozeSpan:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: An exact substring of `exampleSentence`.
+        distractors:
+          type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+    ModuleSummary:
+      type: object
+      required:
+        - id
+        - title
+        - status
+        - cefr
+        - l1Lang
+        - targetLang
+        - chunkCount
+        - isSample
+        - generationState
+        - audioStatus
+        - publishedAt
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        title:
+          type: string
+        status:
+          $ref: '#/components/schemas/ModuleStatus'
+        cefr:
+          $ref: '#/components/schemas/Cefr'
+        l1Lang:
+          $ref: '#/components/schemas/L1Lang'
+        targetLang:
+          $ref: '#/components/schemas/TargetLang'
+        chunkCount:
+          type: integer
+          description: Live (not deleted) chunks.
+        isSample:
+          type: boolean
+          description: Quota-free onboarding sample (ADR-008).
+        generationState:
+          type: string
+          allOf:
+            - $ref: '#/components/schemas/GenerationState'
+          nullable: true
+          description: Null when the module has no generation run (an empty draft).
+        audioStatus:
+          $ref: '#/components/schemas/AudioStatus'
+        publishedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+    ModulePage:
+      type: object
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModuleSummary'
+        nextCursor:
+          type: string
+          nullable: true
+    Module:
+      allOf:
+        - $ref: '#/components/schemas/ModuleSummary'
+        - type: object
+          required:
+            - source
+            - chunks
+            - lessonPlan
+            - generation
+            - share
+            - aiSuggestEnabled
+          properties:
+            aiSuggestEnabled:
+              type: boolean
+              description: True once this module was charged 1 module of the monthly quota, by an AI build or by its first successful suggestion. Then `suggestChunk` never uses quota for it.
+            source:
+              type: object
+              allOf:
+                - $ref: '#/components/schemas/SourceSummary'
+              nullable: true
+              description: Null for an empty draft.
+            chunks:
+              type: array
+              description: Live chunks in teacher order.
+              items:
+                $ref: '#/components/schemas/Chunk'
+            lessonPlan:
+              type: object
+              allOf:
+                - $ref: '#/components/schemas/LessonPlan'
+              nullable: true
+            generation:
+              type: object
+              allOf:
+                - $ref: '#/components/schemas/GenerationStatus'
+              nullable: true
+              description: Null when no generation was ever started (an empty draft).
+            share:
+              type: object
+              allOf:
+                - $ref: '#/components/schemas/ShareLink'
+              nullable: true
+    AudioUrls:
+      type: object
+      required:
+        - enUs
+        - enGb
+      properties:
+        enUs:
+          type: string
+          nullable: true
+          description: '`https://cdn.chunkly.online/audio/<sha256>.mp3`'
+        enGb:
+          type: string
+          nullable: true
+    ChunkAudio:
+      type: object
+      required:
+        - status
+        - phrase
+        - example
+      properties:
+        status:
+          $ref: '#/components/schemas/AudioStatus'
+        phrase:
+          $ref: '#/components/schemas/AudioUrls'
+        example:
+          $ref: '#/components/schemas/AudioUrls'
+    Chunk:
+      type: object
+      required:
+        - id
+        - moduleId
+        - position
+        - version
+        - phrase
+        - kind
+        - cefr
+        - definition
+        - translation
+        - sourceSentence
+        - exampleSentence
+        - clozeSpan
+        - distractors
+        - origin
+        - audio
+        - updatedAt
+      properties:
+        origin:
+          $ref: '#/components/schemas/ChunkOrigin'
+        id:
+          $ref: '#/components/schemas/Uuid'
+        moduleId:
+          $ref: '#/components/schemas/Uuid'
+        position:
+          type: integer
+          minimum: 0
+        version:
+          type: integer
+          minimum: 1
+          description: Incremented on every content edit. Send back as `expectedVersion`.
+        phrase:
+          type: string
+        kind:
+          $ref: '#/components/schemas/ChunkKind'
+        cefr:
+          $ref: '#/components/schemas/Cefr'
+        definition:
+          type: string
+          description: Learner definition in the module's language.
+        translation:
+          type: string
+          nullable: true
+          description: L1 translation; null while enrichment runs or when `l1Lang = none`.
+        sourceSentence:
+          type: string
+          description: |
+            The sentence this chunk is shown in: copied verbatim from the source text, or, when the module's `source.kind` is `phrases`, a generated sentence that shows the item in use.
+        exampleSentence:
+          type: string
+          nullable: true
+        clozeSpan:
+          type: string
+          nullable: true
+          description: Exact substring of `exampleSentence` that is blanked.
+        distractors:
+          type: array
+          description: Exactly 3 when present; empty while enrichment runs.
+          maxItems: 3
+          items:
+            type: string
+        audio:
+          $ref: '#/components/schemas/ChunkAudio'
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+    LessonPlan:
+      type: object
+      description: |
+        The interactive lesson of a module (ADR-048). `warmUp`, `guidedDiscovery`, `practice`
+        and `production` hold blocks in order. `chunkId` of an exercise reads `null` when the
+        linked chunk was deleted after the save.
+      required:
+        - id
+        - version
+        - visibleToLearners
+        - warmUp
+        - guidedDiscovery
+        - practice
+        - production
+        - updatedAt
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        version:
+          type: integer
+          minimum: 1
+          description: 1 on create, +1 on every save.
+        visibleToLearners:
+          type: boolean
+        warmUp:
+          $ref: '#/components/schemas/LessonSection'
+        guidedDiscovery:
+          $ref: '#/components/schemas/LessonSection'
+        practice:
+          $ref: '#/components/schemas/LessonSection'
+        production:
+          $ref: '#/components/schemas/LessonSection'
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+    LessonSection:
+      type: array
+      maxItems: 20
+      items:
+        $ref: '#/components/schemas/LessonBlock'
+    LessonBlock:
+      oneOf:
+        - $ref: '#/components/schemas/NoteBlock'
+        - $ref: '#/components/schemas/MultipleChoiceBlock'
+        - $ref: '#/components/schemas/TrueFalseBlock'
+        - $ref: '#/components/schemas/GapFillBlock'
+        - $ref: '#/components/schemas/MatchingBlock'
+      discriminator:
+        propertyName: type
+        mapping:
+          note: '#/components/schemas/NoteBlock'
+          multiple_choice: '#/components/schemas/MultipleChoiceBlock'
+          true_false: '#/components/schemas/TrueFalseBlock'
+          gap_fill: '#/components/schemas/GapFillBlock'
+          matching: '#/components/schemas/MatchingBlock'
+    NoteBlock:
+      type: object
+      description: Tutor-only text. Used in both the request and the response; a note has no provenance.
+      additionalProperties: false
+      required:
+        - type
+        - id
+        - text
+      properties:
+        type:
+          type: string
+          enum:
+            - note
+        id:
+          $ref: '#/components/schemas/Uuid'
+        text:
+          type: string
+          minLength: 1
+          maxLength: 1000
+    MultipleChoiceBlock:
+      type: object
+      required:
+        - type
+        - id
+        - origin
+        - edited
+        - chunkId
+        - instruction
+        - prompt
+        - options
+      properties:
+        type:
+          type: string
+          enum:
+            - multiple_choice
+        id:
+          $ref: '#/components/schemas/Uuid'
+        origin:
+          $ref: '#/components/schemas/ExerciseOrigin'
+        edited:
+          type: boolean
+          description: An AI exercise whose content the tutor changed.
+        chunkId:
+          type: string
+          format: uuid
+          nullable: true
+        instruction:
+          type: string
+          maxLength: 200
+          nullable: true
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 300
+        options:
+          type: array
+          minItems: 2
+          maxItems: 4
+          items:
+            $ref: '#/components/schemas/MultipleChoiceOption'
+    MultipleChoiceOption:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - text
+        - correct
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        text:
+          type: string
+          minLength: 1
+          maxLength: 120
+        correct:
+          type: boolean
+    TrueFalseBlock:
+      type: object
+      required:
+        - type
+        - id
+        - origin
+        - edited
+        - chunkId
+        - instruction
+        - statement
+        - answer
+      properties:
+        type:
+          type: string
+          enum:
+            - true_false
+        id:
+          $ref: '#/components/schemas/Uuid'
+        origin:
+          $ref: '#/components/schemas/ExerciseOrigin'
+        edited:
+          type: boolean
+        chunkId:
+          type: string
+          format: uuid
+          nullable: true
+        instruction:
+          type: string
+          maxLength: 200
+          nullable: true
+        statement:
+          type: string
+          minLength: 1
+          maxLength: 300
+        answer:
+          type: boolean
+    GapFillBlock:
+      type: object
+      required:
+        - type
+        - id
+        - origin
+        - edited
+        - chunkId
+        - instruction
+        - mode
+        - text
+        - gaps
+        - distractors
+      properties:
+        type:
+          type: string
+          enum:
+            - gap_fill
+        id:
+          $ref: '#/components/schemas/Uuid'
+        origin:
+          $ref: '#/components/schemas/ExerciseOrigin'
+        edited:
+          type: boolean
+        chunkId:
+          type: string
+          format: uuid
+          nullable: true
+        instruction:
+          type: string
+          maxLength: 200
+          nullable: true
+        mode:
+          type: string
+          enum:
+            - typed
+            - word_bank
+        text:
+          type: array
+          description: Text segments around the gaps; there is one more segment than gaps. A segment may be empty.
+          minItems: 2
+          maxItems: 6
+          items:
+            type: string
+            maxLength: 300
+        gaps:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/GapFillGap'
+        distractors:
+          type: array
+          description: Word bank only (0-6); must be empty in typed mode.
+          maxItems: 6
+          items:
+            type: string
+            minLength: 1
+            maxLength: 60
+    GapFillGap:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - answers
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        answers:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items:
+            type: string
+            minLength: 1
+            maxLength: 60
+    MatchingBlock:
+      type: object
+      required:
+        - type
+        - id
+        - origin
+        - edited
+        - chunkId
+        - instruction
+        - pairs
+      properties:
+        type:
+          type: string
+          enum:
+            - matching
+        id:
+          $ref: '#/components/schemas/Uuid'
+        origin:
+          $ref: '#/components/schemas/ExerciseOrigin'
+        edited:
+          type: boolean
+        chunkId:
+          type: string
+          format: uuid
+          nullable: true
+        instruction:
+          type: string
+          maxLength: 200
+          nullable: true
+        pairs:
+          type: array
+          minItems: 2
+          maxItems: 8
+          items:
+            $ref: '#/components/schemas/MatchingPair'
+    MatchingPair:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - left
+        - right
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        left:
+          type: string
+          minLength: 1
+          maxLength: 120
+        right:
+          type: string
+          minLength: 1
+          maxLength: 120
+    LessonProgress:
+      type: object
+      required:
+        - status
+        - total
+        - done
+        - firstTryCorrect
+      properties:
+        status:
+          $ref: '#/components/schemas/ProgressStatus'
+        total:
+          type: integer
+          description: Exercises the lesson has now.
+        done:
+          type: integer
+          description: Exercises solved or revealed.
+        firstTryCorrect:
+          type: integer
+          description: Exercises answered correctly on the first attempt.
+    LessonSummary:
+      description: Lesson progress with the id needed to open the lesson.
+      allOf:
+        - $ref: '#/components/schemas/LessonProgress'
+        - type: object
+          required:
+            - lessonId
+          properties:
+            lessonId:
+              $ref: '#/components/schemas/Uuid'
+    CourseLesson:
+      description: A live standalone lesson in one class, with the learner's progress.
+      allOf:
+        - $ref: '#/components/schemas/LessonSummary'
+        - type: object
+          required:
+            - title
+            - dueOn
+            - overdue
+          properties:
+            title:
+              type: string
+            dueOn:
+              type: string
+              format: date
+              nullable: true
+            overdue:
+              type: boolean
+    CourseLessonProgress:
+      description: |
+        Course lesson progress. `done` counts exercises right, shown or sent (open answers);
+        `firstTryCorrect` and `checked` count auto-checked exercises only (`checked`: with at least one try);
+        `toReview` counts sent open answers without feedback.
+      allOf:
+        - $ref: '#/components/schemas/LessonProgress'
+        - type: object
+          required:
+            - checked
+            - toReview
+          properties:
+            checked:
+              type: integer
+            toReview:
+              type: integer
+    GenerationStageStatus:
+      type: object
+      required:
+        - stage
+        - state
+        - attempts
+        - errorCode
+      properties:
+        stage:
+          $ref: '#/components/schemas/GenerationStage'
+        state:
+          $ref: '#/components/schemas/StageState'
+        attempts:
+          type: integer
+          minimum: 0
+        errorCode:
+          type: string
+          allOf:
+            - $ref: '#/components/schemas/GenerationErrorCode'
+          nullable: true
+    GenerationStatus:
+      type: object
+      description: Full snapshot; also the payload of every SSE event.
+      required:
+        - moduleId
+        - revision
+        - state
+        - currentStage
+        - stages
+        - queuedReason
+        - chunkCount
+        - quotaConsumed
+        - cacheHit
+        - startedAt
+        - finishedAt
+        - updatedAt
+      properties:
+        moduleId:
+          $ref: '#/components/schemas/Uuid'
+        revision:
+          type: integer
+          format: int64
+          description: Monotonic; increments on every change. Used as the SSE event id.
+        state:
+          $ref: '#/components/schemas/GenerationState'
+        currentStage:
+          type: string
+          allOf:
+            - $ref: '#/components/schemas/GenerationStage'
+          nullable: true
+        stages:
+          type: array
+          items:
+            $ref: '#/components/schemas/GenerationStageStatus'
+        queuedReason:
+          type: string
+          allOf:
+            - $ref: '#/components/schemas/QueuedReason'
+          nullable: true
+        chunkCount:
+          type: integer
+          description: Chunks available so far (stage 1 output is visible before later stages finish).
+        quotaConsumed:
+          type: boolean
+          description: False on failure before "chunks ready" - the UI says the quota was not used.
+        cacheHit:
+          type: boolean
+          description: True when the chunks came from an identical earlier build (no AI call).
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+        finishedAt:
+          type: string
+          format: date-time
+          nullable: true
+        updatedAt:
+          $ref: '#/components/schemas/Timestamp'
+    ShareLink:
+      type: object
+      required:
+        - cohortId
+        - cohortName
+        - joinTokenId
+        - joinUrl
+      properties:
+        cohortId:
+          $ref: '#/components/schemas/Uuid'
+        cohortName:
+          type: string
+        joinTokenId:
+          $ref: '#/components/schemas/Uuid'
+        joinUrl:
+          type: string
+          description: '`https://app.chunkly.online/join/<token>`'
+    Cohort:
+      type: object
+      required:
+        - id
+        - name
+        - newCardsPerDay
+        - studentCount
+        - moduleCount
+        - lessonCount
+        - archived
+        - createdAt
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        name:
+          type: string
+        newCardsPerDay:
+          type: integer
+          minimum: 5
+          maximum: 30
+        studentCount:
+          type: integer
+        moduleCount:
+          type: integer
+        lessonCount:
+          type: integer
+          description: Lessons assigned to the class (live and hidden).
+        archived:
+          type: boolean
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+    CohortDetail:
+      allOf:
+        - $ref: '#/components/schemas/Cohort'
+        - type: object
+          required:
+            - assignments
+            - lessons
+            - joinTokens
+          properties:
+            assignments:
+              type: array
+              items:
+                $ref: '#/components/schemas/Assignment'
+            lessons:
+              type: array
+              description: Class lesson order. Standalone lessons only.
+              items:
+                $ref: '#/components/schemas/LessonAssignment'
+            joinTokens:
+              type: array
+              items:
+                $ref: '#/components/schemas/JoinToken'
+    Assignment:
+      type: object
+      required:
+        - id
+        - cohortId
+        - moduleId
+        - moduleTitle
+        - dueOn
+        - position
+        - createdAt
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        cohortId:
+          $ref: '#/components/schemas/Uuid'
+        moduleId:
+          $ref: '#/components/schemas/Uuid'
+        moduleTitle:
+          type: string
+        dueOn:
+          type: string
+          format: date
+          nullable: true
+          description: Soft deadline (display and ordering only; never locks content).
+        position:
+          type: integer
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+    LessonAssignment:
+      type: object
+      required:
+        - id
+        - cohortId
+        - lessonId
+        - title
+        - live
+        - visibleToLearners
+        - moduleCount
+        - exerciseCount
+        - dueOn
+        - position
+        - courseCount
+        - learnersDone
+        - createdAt
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        cohortId:
+          $ref: '#/components/schemas/Uuid'
+        lessonId:
+          $ref: '#/components/schemas/Uuid'
+        title:
+          type: string
+        live:
+          type: boolean
+          description: '`visibleToLearners` and at least one complete exercise.'
+        visibleToLearners:
+          type: boolean
+          description: Published; `live` also needs a complete exercise.
+        moduleCount:
+          type: integer
+          description: Linked modules of the lesson (course row `{n} modules`, FR-011).
+        exerciseCount:
+          type: integer
+          description: Exercises the lesson has now (course row `{n} exercises`, FR-011).
+        dueOn:
+          type: string
+          format: date
+          nullable: true
+          description: Soft deadline for this class (display and ordering only; never locks).
+        position:
+          type: integer
+        courseCount:
+          type: integer
+          description: Classes of the tutor this lesson is assigned to (archived included).
+        learnersDone:
+          type: integer
+          description: Learners enrolled in this class whose progress on the lesson is `completed`.
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+    JoinToken:
+      type: object
+      required:
+        - id
+        - cohortId
+        - joinUrl
+        - maxUses
+        - uses
+        - expiresAt
+        - revokedAt
+        - state
+        - createdAt
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        cohortId:
+          $ref: '#/components/schemas/Uuid'
+        joinUrl:
+          type: string
+          description: Shown on every read (join links are shareable invites, ADR-037).
+        maxUses:
+          type: integer
+          nullable: true
+        uses:
+          type: integer
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        revokedAt:
+          type: string
+          format: date-time
+          nullable: true
+        state:
+          $ref: '#/components/schemas/JoinTokenState'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+    StudentCourseLesson:
+      description: One live lesson of the class with this learner's progress.
+      allOf:
+        - $ref: '#/components/schemas/CourseLessonProgress'
+        - type: object
+          required:
+            - lessonId
+            - title
+            - dueOn
+            - overdue
+          properties:
+            lessonId:
+              $ref: '#/components/schemas/Uuid'
+            title:
+              type: string
+            dueOn:
+              type: string
+              format: date
+              nullable: true
+            overdue:
+              type: boolean
+    StudentModuleProgress:
+      type: object
+      required:
+        - moduleId
+        - title
+        - teacherDisplayName
+        - dueOn
+        - overdue
+        - status
+        - chunksTotal
+        - chunksMastered
+        - lesson
+        - targetLang
+      properties:
+        moduleId:
+          $ref: '#/components/schemas/Uuid'
+        title:
+          type: string
+        targetLang:
+          $ref: '#/components/schemas/TargetLang'
+        lesson:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/LessonSummary'
+          nullable: true
+          description: Null when the module has no visible lesson.
+        teacherDisplayName:
+          type: string
+          nullable: true
+        dueOn:
+          type: string
+          format: date
+          nullable: true
+        overdue:
+          type: boolean
+        status:
+          $ref: '#/components/schemas/ProgressStatus'
+        chunksTotal:
+          type: integer
+        chunksMastered:
+          type: integer
+    LearnerModule:
+      allOf:
+        - $ref: '#/components/schemas/StudentModuleProgress'
+        - type: object
+          required:
+            - l1Lang
+            - chunks
+          properties:
+            l1Lang:
+              $ref: '#/components/schemas/L1Lang'
+            chunks:
+              type: array
+              items:
+                $ref: '#/components/schemas/LearnerChunk'
+    LearnerChunk:
+      type: object
+      description: The learner-facing part of a chunk. No distractors, source sentence, version or origin.
+      required:
+        - id
+        - position
+        - phrase
+        - kind
+        - cefr
+        - definition
+        - translation
+        - exampleSentence
+        - clozeSpan
+        - audio
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        position:
+          type: integer
+          minimum: 0
+        phrase:
+          type: string
+        kind:
+          $ref: '#/components/schemas/ChunkKind'
+        cefr:
+          $ref: '#/components/schemas/Cefr'
+        definition:
+          type: string
+        translation:
+          type: string
+          nullable: true
+        exampleSentence:
+          type: string
+        clozeSpan:
+          type: string
+        audio:
+          $ref: '#/components/schemas/ChunkAudio'
