@@ -50,7 +50,8 @@ export interface paths {
             };
             cookie?: never;
         };
-        get?: never;
+        /** Module with chunks, lesson plan, generation and share state */
+        get: operations["getModule"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1683,6 +1684,30 @@ export interface operations {
                 };
             };
             422: components["responses"]["ValidationFailed"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    getModule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                moduleId: components["parameters"]["ModuleId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Module"];
+                };
+            };
+            404: components["responses"]["NotFound"];
             default: components["responses"]["Problem"];
         };
     };

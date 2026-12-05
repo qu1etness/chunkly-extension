@@ -21,13 +21,13 @@ Users:
 | Distributed from **GitHub Releases** ("Load unpacked"), **not the Web Store** for now | Ship early without store review. |
 | **Fixed extension ID** `fneppkahnlhmfpcmnppnaccllgaaogch` from the public key in `src/manifest.json` (`key`) | The API allow-lists the Origin `chrome-extension://fneppkahnlhmfpcmnppnaccllgaaogch`; a path-derived ID would differ per user and every write would get `403 origin_not_allowed`. **Never change or remove `key`.** The private key is kept by the owner outside this repo (needed only for a future Web Store upload, so the ID stays). Never commit a `.pem`. |
 | **No new API, no extension token** | It rides the user's web session cookie; every quota and CSRF rule of the web app applies as is. |
-| Save **right after** a successful suggestion (no review step); the result shows a link to edit the chunk on the site | The point is to take the routine off the user. |
+| Save **right after** a successful suggestion (no review step); the result shows a link to edit the chunk on the site. Exception: a tutor confirms once before the first fill on a module that would use quota | The point is to take the routine off the user, without spending their quota silently. |
 | Remember the last chosen module in `chrome.storage.local`; no special "Inbox" module | No new server entity. |
 | Tutor and learner both in v1 | Only the URLs differ. |
 
 ## How it talks to the API
 
-Contract: `contract/openapi.yaml`, a **subset** of the monorepo contract (7 operations). It is generated in the monorepo by `contracts/generate.sh` from `contracts/redocly.extension.yaml` into `contracts/extension.openapi.yaml`; copy that file here and run `npm run generate`. Never edit it or `src/generated/` by hand. If you need another operation, the owner adds it to `redocly.extension.yaml` in the monorepo first.
+Contract: `contract/openapi.yaml`, a **subset** of the monorepo contract (8 operations). It is generated in the monorepo by `contracts/generate.sh` from `contracts/redocly.extension.yaml` into `contracts/extension.openapi.yaml`; copy that file here and run `npm run generate`. Never edit it or `src/generated/` by hand. If you need another operation, the owner adds it to `redocly.extension.yaml` in the monorepo first.
 
 Hosts: prod API `https://api.chunkly.online`, web `https://chunkly.online`. Dev (`npm run build:dev`): API `http://localhost:8080`, web `http://localhost:3000`.
 
@@ -40,9 +40,12 @@ Auth, exactly as the API enforces it:
 Flow:
 1. `GET /v1/me` → `user.role` (`teacher` / `student`), `user.email` (null = learner cannot use AI).
 2. Modules: tutor `GET /v1/modules`, learner `GET /v1/learn/personal-modules`. Both return `{ items: ModuleSummary[], nextCursor }`. Show `title`, `targetLang` (`en`/`es`, so a Spanish phrase does not land in an English module) and `status` (a tutor's `published` module is visible to learners at once: mark it).
+   - **Tutor only, before the first fill on a module:** `GET /v1/modules/{moduleId}` → `aiSuggestEnabled`. When it is `false`, the first successful suggestion uses 1 AI module of the monthly quota, so show the Confirm state (DESIGN.md) first; the web app asks the same. When `true`, fill straight away. Learners are never charged this way and get no confirm.
 3. Suggest: tutor `POST /v1/modules/{moduleId}/chunks/suggest`, learner `POST /v1/learn/personal-modules/{moduleId}/chunks/suggest`. Body `{ phrase, hint }`: `phrase` ≤ 120 characters; `hint` ≤ 120 characters is **the sentence around the selection** (it picks the right sense). Send an `Idempotency-Key` (a UUID per press) so a retry costs no extra attempt. 30 s server deadline. Returns `ChunkSuggestion`; nothing is saved yet.
 4. Save: tutor `POST /v1/modules/{moduleId}/chunks`, learner `POST /v1/learn/personal-modules/{moduleId}/chunks`. Body = the suggestion fields as they are plus `phrase` (`CreateChunkRequest`).
-5. Show "Added" and a link: tutor `${APP_URL}/modules/{moduleId}`, learner `${APP_URL}/learn/modules/{moduleId}`.
+5. Show "Added" and a link: tutor `${APP_URL}/modules/{moduleId}`, learner `${APP_URL}/learn/modules/{moduleId}/edit`.
+
+UI, states and every user-facing string: [DESIGN.md](./DESIGN.md). Read it before any UI work.
 
 Errors are RFC 9457 problem+json; branch on `code`, never on text:
 
@@ -61,7 +64,7 @@ Errors are RFC 9457 problem+json; branch on `code`, never on text:
 
 ## Compatibility rule
 
-Installed copies never auto-update. The monorepo promises (ADR-057) that the 7 operations only change backward-compatibly. Here: ignore unknown response fields, give unknown enum values a fallback label, and treat every `nullable` field as possibly `null`.
+Installed copies never auto-update. The monorepo promises (ADR-057) that the 8 operations only change backward-compatibly. Here: ignore unknown response fields, give unknown enum values a fallback label, and treat every `nullable` field as possibly `null`.
 
 ## Status and next steps
 

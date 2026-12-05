@@ -21,6 +21,8 @@ await build({
   },
 });
 await cp("src/popup.html", "dist/popup.html");
+await cp("src/styles.css", "dist/styles.css");
+await cp("src/icons", "dist/icons", { recursive: true });
 
 const pkg = JSON.parse(await readFile("package.json", "utf8"));
 const manifest = JSON.parse(await readFile("src/manifest.json", "utf8"));

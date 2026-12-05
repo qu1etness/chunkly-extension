@@ -4,3 +4,6 @@ dist/
 # The extension private key must never be committed (see AGENTS.md).
 *.pem
 .env*
+.claude
+.agents
+skills-lock.json

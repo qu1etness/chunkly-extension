@@ -107,6 +107,26 @@ paths:
   /v1/modules/{moduleId}:
     parameters:
       - $ref: '#/components/parameters/ModuleId'
+    get:
+      tags:
+        - modules
+      operationId: getModule
+      summary: Module with chunks, lesson plan, generation and share state
+      x-roles:
+        - teacher
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Module'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/modules/{moduleId}/generation:
     parameters:
       - $ref: '#/components/parameters/ModuleId'
